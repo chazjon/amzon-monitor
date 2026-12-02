@@ -4,7 +4,6 @@ fetching/scrapling_backend.py — 基于 Scrapling 的原生 Fetcher 适配器
 """
 import random
 from typing import List, Optional
-from scrapling.fetchers import Fetcher
 
 from .base import BaseBackend, PageResponse
 
@@ -28,6 +27,19 @@ class ScraplingBackend(BaseBackend):
         self.proxy = proxy
 
     def get(self, url: str) -> PageResponse:
+        try:
+            from scrapling.fetchers import Fetcher
+        except Exception as e:
+            return PageResponse(
+                url=url,
+                status=0,
+                text="",
+                backend="scrapling",
+                fingerprint="",
+                proxy=self.proxy or "",
+                error=f"ScraplingImportError: {e}",
+            )
+
         imp = random.choice(self.impersonate_list)
         try:
             r = Fetcher.get(

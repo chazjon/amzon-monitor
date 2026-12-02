@@ -51,14 +51,14 @@ except ModuleNotFoundError:
     import httpx
 
 try:
-    import scrapling
+    import curl_cffi
 except ModuleNotFoundError:
-    print("未找到 scrapling，正在自动安装...", file=sys.stderr, flush=True)
-    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "scrapling[fetchers]>=0.3.9,<0.4.0"],
+    print("未找到 curl_cffi，正在自动安装...", file=sys.stderr, flush=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "curl_cffi"],
                    check=True)
-    import scrapling
+    import curl_cffi
 
-from fetching import ScraplingBackend, HttpxBackend, ChainBackend, BaseBackend
+from fetching import ScraplingBackend, HttpxBackend, OmkarAmazonBackend, ChainBackend, BaseBackend
 
 # ============================== 配置区 ==============================
 
@@ -364,16 +364,19 @@ def parse_product_page(html):
     return rating, reviews, lazy, has_ratings
 
 
-def build_backend(backend_type: str = "scrapling", proxy: Optional[str] = None) -> BaseBackend:
+def build_backend(backend_type: str = "omkar", proxy: Optional[str] = None) -> BaseBackend:
     """根据配置创建抓取后端"""
-    if backend_type == "scrapling":
+    if backend_type == "omkar":
+        return OmkarAmazonBackend(timeout=REQUEST_TIMEOUT, proxy=proxy)
+    elif backend_type == "scrapling":
         return ScraplingBackend(timeout=REQUEST_TIMEOUT, proxy=proxy)
     elif backend_type == "httpx":
         return HttpxBackend(user_agents=USER_AGENTS, timeout=REQUEST_TIMEOUT, proxy=proxy)
     elif backend_type == "chain":
+        o = OmkarAmazonBackend(timeout=REQUEST_TIMEOUT, proxy=proxy)
         s = ScraplingBackend(timeout=REQUEST_TIMEOUT, proxy=proxy)
         h = HttpxBackend(user_agents=USER_AGENTS, timeout=REQUEST_TIMEOUT, proxy=proxy)
-        return ChainBackend([s, h])
+        return ChainBackend([o, s, h])
     else:
         raise ValueError(f"未知的后端类型: {backend_type}")
 
@@ -475,7 +478,7 @@ def main():
         _ACTIVE_URL = sys.argv[i + 1]
         print(f"使用指定表格: {_ACTIVE_URL}", flush=True)
 
-    backend_type = "scrapling"
+    backend_type = "omkar"
     if "--backend" in sys.argv:
         i = sys.argv.index("--backend")
         backend_type = sys.argv[i + 1]
