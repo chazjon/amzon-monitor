@@ -27,7 +27,10 @@ amazon_monitor.py — 亚马逊商品评分/评论数每日监控
 网络：自动遵循环境变量 HTTP_PROXY / HTTPS_PROXY（httpx trust_env）
 """
 
+import base64
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -37,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
@@ -63,6 +67,16 @@ from fetching import ScraplingBackend, HttpxBackend, OmkarAmazonBackend, ChainBa
 # ============================== 配置区 ==============================
 
 SPREADSHEET_URL = "https://tcn4m7idpero.feishu.cn/sheets/HpK9swqZwhiCKztODP3c17twn4f"
+
+# 飞书群自定义机器人 Webhook 与签名密钥（支持环境变量覆盖）
+FEISHU_WEBHOOK_URL = os.environ.get(
+    "FEISHU_WEBHOOK_URL",
+    "https://open.feishu.cn/open-apis/bot/v2/hook/5e3dbf64-c588-453f-86d2-7ca793ea6eb7"
+)
+FEISHU_WEBHOOK_SECRET = os.environ.get(
+    "FEISHU_WEBHOOK_SECRET",
+    "BL8oft38Dri2Sb2zoDsQ"
+)
 
 # 当前实际使用的表格 URL；默认生产表，也可用 --url 覆盖（用于测试副本表）
 _ACTIVE_URL = SPREADSHEET_URL
@@ -312,6 +326,53 @@ def compare_and_highlight(sheet_name, dry_run):
                   "--range", rng, "--background-color", "#FFFF00"])
     action = "将标黄" if dry_run else "已标黄"
     return len(diff_cells), f"对比前一日完成：{len(diff_cells)} 处不一致{action}"
+
+
+def send_feishu_notification(title: str, elements: list, template: str = "blue",
+                             webhook_url: Optional[str] = None,
+                             secret: Optional[str] = None):
+    """通过飞书自定义机器人 Webhook 发送卡片消息（支持签名校验）。"""
+    url = webhook_url or FEISHU_WEBHOOK_URL
+    sec = secret or FEISHU_WEBHOOK_SECRET
+    if not url:
+        return
+
+    payload = {
+        "msg_type": "interactive",
+        "card": {
+            "header": {
+                "template": template,
+                "title": {"content": title, "tag": "plain_text"}
+            },
+            "elements": elements
+        }
+    }
+
+    if sec:
+        timestamp = str(int(time.time()))
+        string_to_sign = f"{timestamp}\n{sec}"
+        hmac_code = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+        sign = base64.b64encode(hmac_code).decode("utf-8")
+        payload["timestamp"] = timestamp
+        payload["sign"] = sign
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_body = resp.read().decode("utf-8")
+            res_json = json.loads(resp_body)
+            if res_json.get("code") != 0 and res_json.get("StatusCode") != 0:
+                print(f"[飞书通知告警] 推送返回异常: {resp_body}", file=sys.stderr, flush=True)
+            else:
+                print("[飞书通知] 监控日报已成功推送至飞书群机器人", flush=True)
+    except Exception as e:
+        print(f"[飞书通知失败] 发送异常: {e}", file=sys.stderr, flush=True)
 
 
 def list_sheet_names():
@@ -594,19 +655,47 @@ def main():
         ok = sum(1 for r in results.values() if r.status == "ok")
         nr = sum(1 for r in results.values() if r.status == "no_rating")
         blk = sum(1 for r in results.values() if r.status == "blocked")
+        elapsed = int(time.time() - started)
         print("============ 运行中止（疑似反爬拦截） ============", flush=True)
         print(f"日期: {TODAY}", flush=True)
         print(f"已抓取: {len(results)} | 成功: {ok} | 无评分: {nr} | 被拦截: {blk}",
               flush=True)
-        print(f"耗时: {int(time.time() - started)}s", flush=True)
+        print(f"耗时: {elapsed}s", flush=True)
         print("说明: 被拦截/未处理的 ASIN 未写入，保持空列。换 IP 后重跑即可覆盖补齐。",
               flush=True)
+        if not dry_run:
+            elements = [
+                {
+                    "tag": "div",
+                    "text": {
+                        "content": (
+                            f"⚠️ **亚马逊监控任务触发反爬熔断中止！**\n"
+                            f"📅 **日期**：{TODAY}\n"
+                            f"⏱️ **耗时**：{elapsed}s\n"
+                            f"📊 **处理进度**：已尝试 {len(results)}/{len(asins)} 个 ASIN\n"
+                            f"✅ **成功**：{ok} | ⚪ **无评分**：{nr} | 🚫 **被拦截**：{blk}\n\n"
+                            f"💡 **说明**：连续 {BLOCK_ABORT_THRESHOLD} 个页面被风控拦截，已自动保存成功数据并安全熔断。请稍后更换出口 IP 或会话后重试。"
+                        ),
+                        "tag": "lark_md"
+                    }
+                }
+            ]
+            send_feishu_notification(
+                title="🚨 亚马逊监控任务熔断告警",
+                elements=elements,
+                template="red"
+            )
         return 3
 
     # 5. 对比前一天，不一致把当天单元格标黄
+    highlight_summary = []
+    total_highlighted = 0
     for info in infos:
-        _n, desc = compare_and_highlight(info.name, dry_run)
+        cnt, desc = compare_and_highlight(info.name, dry_run)
         print(f"工作表「{info.name}」: {desc}", flush=True)
+        if cnt > 0:
+            highlight_summary.append(f"- **{info.name}**：{cnt} 处变动标黄")
+            total_highlighted += cnt
 
     # 6. 摘要
     ok = sum(1 for r in results.values() if r.status == "ok")
@@ -622,6 +711,32 @@ def main():
         for asin, err in failed.items():
             print(f"  - {asin}: {err}", flush=True)
     print(f"耗时: {elapsed}s", flush=True)
+
+    if not dry_run:
+        status_icon = "✅" if not failed else "⚠️"
+        tmpl = "blue" if not failed else "orange"
+        highlight_text = "\n".join(highlight_summary) if highlight_summary else "各工作表数据与前一日对比无变动"
+        fail_text = f"\n❌ **失败商品数**：{len(failed)}" if failed else ""
+        card_content = (
+            f"{status_icon} **今日亚马逊商品评分监控已完成！**\n"
+            f"📅 **监控日期**：{TODAY}\n"
+            f"⏱️ **任务耗时**：{elapsed}s\n"
+            f"📊 **抓取统计**：总数 {len(results)} | 成功 {ok} | 无评分 {nr}{fail_text}\n"
+            f"⭐ **评分/评论变动标黄**：共 {total_highlighted} 处\n{highlight_text}\n\n"
+            f"🔗 [点击打开飞书监控表格]({_ACTIVE_URL})"
+        )
+        elements = [
+            {
+                "tag": "div",
+                "text": {"content": card_content, "tag": "lark_md"}
+            }
+        ]
+        send_feishu_notification(
+            title=f"📊 亚马逊商品监控日报 ({TODAY})",
+            elements=elements,
+            template=tmpl
+        )
+
     return 0
 
 
@@ -630,4 +745,18 @@ if __name__ == "__main__":
         sys.exit(main())
     except FatalError as e:
         print(f"致命错误: {e}", file=sys.stderr)
+        try:
+            send_feishu_notification(
+                title="🚨 亚马逊监控任务致命异常",
+                elements=[{
+                    "tag": "div",
+                    "text": {
+                        "content": f"❌ **监控脚本发生致命错误，任务异常中断**\n\n**错误详情**：\n`{str(e)}`",
+                        "tag": "lark_md"
+                    }
+                }],
+                template="red"
+            )
+        except Exception:
+            pass
         sys.exit(2)
