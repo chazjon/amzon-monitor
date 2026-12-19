@@ -66,7 +66,12 @@ from fetching import ScraplingBackend, HttpxBackend, OmkarAmazonBackend, ChainBa
 
 # ============================== 配置区 ==============================
 
-SPREADSHEET_URL = "https://tcn4m7idpero.feishu.cn/sheets/HpK9swqZwhiCKztODP3c17twn4f"
+# 默认监控的飞书表格列表（支持多表格同时监控）
+DEFAULT_SPREADSHEET_URLS = [
+    "https://tcn4m7idpero.feishu.cn/sheets/HpK9swqZwhiCKztODP3c17twn4f",  # 亚马逊商品监控 (原表)
+    "https://tcn4m7idpero.feishu.cn/wiki/RgIGw13hkiI2PnkcYOTcXtbqnWe?from=from_copylink&sheet=6Eetm5",  # 亚马逊商品评论监控-永强 (新表)
+]
+SPREADSHEET_URL = DEFAULT_SPREADSHEET_URLS[0]
 
 # 飞书群自定义机器人 Webhook 与签名密钥（支持环境变量覆盖）
 FEISHU_WEBHOOK_URL = os.environ.get(
@@ -150,9 +155,35 @@ BLOCK_RE = re.compile(
     r'|we just need to make sure you.re not a robot'
     r'|Service Unavailable)', re.I)
 PRODUCT_TITLE_RE = re.compile(r'id="productTitle"')
-DATE_PREFIX_RE = re.compile(r'^\s*(\d{4}-\d{2}-\d{2})')
+DATE_PREFIX_RE = re.compile(r'^\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})')
+
+
+def normalize_date(d_str: str) -> Optional[str]:
+    """将 YYYY-MM-DD, YYYY/MM/DD, YYYY.M.D 等格式归一化为 YYYY-MM-DD。"""
+    if not d_str:
+        return None
+    m = DATE_PREFIX_RE.match(d_str)
+    if not m:
+        return None
+    raw = m.group(1)
+    parts = re.split(r'[-/.]', raw)
+    if len(parts) == 3:
+        try:
+            y, m_val, d_val = int(parts[0]), int(parts[1]), int(parts[2])
+            return f"{y:04d}-{m_val:02d}-{d_val:02d}"
+        except ValueError:
+            return None
+    return None
 
 # ============================== 数据结构 ==============================
+
+
+@dataclass
+class WorkbookTarget:
+    url: str
+    title: str = ""
+    infos: list = field(default_factory=list)
+    today_cols: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -161,6 +192,7 @@ class SheetInfo:
     header: list = field(default_factory=list)          # 第 1 行表头
     asin_rows: dict = field(default_factory=dict)       # asin -> 行号
     today_col_idx: Optional[int] = None                 # 今日列 0 基列号（无则 None）
+    url: str = ""                                       # 所属工作簿 URL
 
 
 @dataclass
@@ -186,9 +218,10 @@ class FatalError(Exception):
 # ============================== 飞书读写 ==============================
 
 
-def lark(args):
+def lark(args, url=None):
     """调用 lark-cli sheets 子命令，返回 data 字段；失败抛 FatalError。"""
-    cmd = ["lark-cli", "sheets", *args, "--url", _ACTIVE_URL]
+    target_url = url or _ACTIVE_URL
+    cmd = ["lark-cli", "sheets", *args, "--url", target_url]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            env=LARK_ENV, timeout=180)
@@ -216,9 +249,9 @@ def col_letter(idx0):
     return s
 
 
-def read_sheet_rows(sheet_name):
+def read_sheet_rows(sheet_name, url=None):
     """读取整个工作表，返回 {行号: [单元格字符串, ...]}。"""
-    data = lark(["+csv-get", "--sheet-name", sheet_name])
+    data = lark(["+csv-get", "--sheet-name", sheet_name], url=url)
     rows = {}
     for line in data.get("annotated_csv", "").splitlines():
         m = re.match(r"^\[row=(\d+)\]\s?(.*)$", line)
@@ -231,9 +264,9 @@ def read_sheet_rows(sheet_name):
     return rows
 
 
-def analyze_sheet(name):
+def analyze_sheet(name, url=None):
     """读取一个工作表，提取表头、ASIN 行号映射、今日列位置。"""
-    rows = read_sheet_rows(name)
+    rows = read_sheet_rows(name, url=url)
     header = rows.get(1, [])
     asin_rows = {}
     for rn in sorted(rows):
@@ -244,12 +277,12 @@ def analyze_sheet(name):
             asin_rows.setdefault(cells[0], rn)
     today_col_idx = None
     for i, h in enumerate(header):
-        m = DATE_PREFIX_RE.match(h)
-        if m and m.group(1) == TODAY:
+        norm_h = normalize_date(h)
+        if norm_h == TODAY:
             today_col_idx = i
             break
     return SheetInfo(name=name, header=header, asin_rows=asin_rows,
-                     today_col_idx=today_col_idx)
+                     today_col_idx=today_col_idx, url=url or _ACTIVE_URL)
 
 
 def ensure_today_column(info, dry_run):
@@ -258,9 +291,9 @@ def ensure_today_column(info, dry_run):
         return col_letter(info.today_col_idx), False
     if not dry_run:
         lark(["+dim-insert", "--sheet-name", info.name,
-              "--position", "B", "--count", "1"])
+              "--position", "B", "--count", "1"], url=info.url)
         lark(["+cells-set", "--sheet-name", info.name,
-              "--range", "B1", "--cells", json.dumps([[{"value": TODAY}]])])
+              "--range", "B1", "--cells", json.dumps([[{"value": TODAY}]])], url=info.url)
     return "B", True
 
 
@@ -283,24 +316,24 @@ def write_results(info, col, results, dry_run, only_success=False):
         return len(writes)
     for i in range(0, len(writes), 90):   # --writes 单次上限 100 条
         chunk = writes[i:i + 90]
-        lark(["+cells-set", "--writes", json.dumps(chunk, ensure_ascii=False)])
+        lark(["+cells-set", "--writes", json.dumps(chunk, ensure_ascii=False)], url=info.url)
     return len(writes)
 
 
-def compare_and_highlight(sheet_name, dry_run):
+def compare_and_highlight(sheet_name, dry_run, url=None):
     """对比当天与前一天的单元格值，不一致时把当天单元格标黄。
 
     返回 (标黄数, 描述)。以表头中的日期为准定位今日列与前一日列，
     仅当两个对应的单元格当前都有值且值不同才标黄（空值/新 ASIN 不标）。
     """
-    rows = read_sheet_rows(sheet_name)
+    rows = read_sheet_rows(sheet_name, url=url)
     header = rows.get(1, [])
     yday = (datetime.now(TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
 
     def find_date_col(target):
         for i, h in enumerate(header):
-            m = DATE_PREFIX_RE.match(h)
-            if m and m.group(1) == target:
+            norm_h = normalize_date(h)
+            if norm_h == target:
                 return i
         return None
 
@@ -323,7 +356,7 @@ def compare_and_highlight(sheet_name, dry_run):
     if diff_cells and not dry_run:
         for rng in diff_cells:
             lark(["+cells-set-style", "--sheet-name", sheet_name,
-                  "--range", rng, "--background-color", "#FFFF00"])
+                  "--range", rng, "--background-color", "#FFFF00"], url=url)
     action = "将标黄" if dry_run else "已标黄"
     return len(diff_cells), f"对比前一日完成：{len(diff_cells)} 处不一致{action}"
 
@@ -375,13 +408,14 @@ def send_feishu_notification(title: str, elements: list, template: str = "blue",
         print(f"[飞书通知失败] 发送异常: {e}", file=sys.stderr, flush=True)
 
 
-def list_sheet_names():
+def list_sheet_names(url=None):
     """列出工作簿中全部工作表名（读取所有工作表 A 列 ASIN）。"""
-    data = lark(["+workbook-info"])
+    data = lark(["+workbook-info"], url=url)
     names = [s["sheet_name"] for s in data.get("sheets", [])]
     if not names:
         raise FatalError("工作簿中没有工作表")
-    return names
+    title = data.get("title", "未命名表格")
+    return names, title
 
 # ============================== 亚马逊抓取 ==============================
 
@@ -556,37 +590,42 @@ def main():
     print(f"[{TODAY}] 亚马逊商品监控开始{'（dry-run，不写回）' if dry_run else ''} [后端: {backend_type}]",
           flush=True)
 
-    # 1. 读取清单（动态获取全部工作表，读取每张表 A 列 ASIN）
-    sheet_names = list_sheet_names()
-    print(f"工作表: {sheet_names}", flush=True)
-    infos = [analyze_sheet(n) for n in sheet_names]
-    for info in infos:
-        col_desc = (f"已存在今日列 {col_letter(info.today_col_idx)}"
-                    if info.today_col_idx is not None else "无今日列，将插入 B 列")
-        print(f"工作表「{info.name}」: {len(info.asin_rows)} 个 ASIN，{col_desc}",
-              flush=True)
+    # 1. 确定监控表格目标列表
+    target_urls = [_ACTIVE_URL] if "--url" in sys.argv else DEFAULT_SPREADSHEET_URLS
 
-    # 2. 跨表去重，保持首次出现顺序
-    asins = []
-    for info in infos:
-        for asin in info.asin_rows:
-            if asin not in asins:
-                asins.append(asin)
+    workbooks = []
+    all_infos = []
+    all_asins = []
+
+    print(f"待监控工作簿数量: {len(target_urls)}", flush=True)
+    for t_url in target_urls:
+        sheet_names, title = list_sheet_names(url=t_url)
+        print(f"\n📂 工作簿「{title}」({t_url}):", flush=True)
+        print(f"   包含工作表: {sheet_names}", flush=True)
+        wb_infos = [analyze_sheet(n, url=t_url) for n in sheet_names]
+        wb_today_cols = {}
+        for info in wb_infos:
+            col_desc = (f"已存在今日列 {col_letter(info.today_col_idx)}"
+                        if info.today_col_idx is not None else "无今日列，将插入 B 列")
+            print(f"   工作表「{info.name}」: {len(info.asin_rows)} 个 ASIN，{col_desc}",
+                  flush=True)
+            col, inserted = ensure_today_column(info, dry_run)
+            wb_today_cols[info.name] = col
+            if not dry_run:
+                c_desc = f"{col} 列（新插入）" if inserted else f"{col} 列"
+                print(f"   工作表「{info.name}」: 今日列 {c_desc} 已就绪", flush=True)
+            for asin in info.asin_rows:
+                if asin not in all_asins:
+                    all_asins.append(asin)
+            all_infos.append(info)
+        workbooks.append(WorkbookTarget(url=t_url, title=title, infos=wb_infos, today_cols=wb_today_cols))
+
     if limit:
-        asins = asins[:limit]
-    print(f"去重后待抓取: {len(asins)} 个", flush=True)
+        all_asins = all_asins[:limit]
+    print(f"\n去重后总计待抓取 ASIN: {len(all_asins)} 个", flush=True)
 
-    # 3. 先建好所有工作表的今日列（供分批写回使用，避免重复插入）
-    today_cols = {}
-    for info in infos:
-        col, inserted = ensure_today_column(info, dry_run)
-        today_cols[info.name] = col
-        if not dry_run:
-            col_desc = f"{col} 列（新插入）" if inserted else f"{col} 列"
-            print(f"工作表「{info.name}」: 今日列 {col_desc} 已就绪", flush=True)
-
-    # 4. 分批抓取 + 分批写回：每 BATCH_SIZE 个写回一次，防止前台超时被 kill
-    #    导致全部结果丢失（此前 99/267 被 kill、未触发写回的问题）
+    # 2. 分批抓取 + 分批写回：每 BATCH_SIZE 个写回一次，防止前台超时被 kill
+    #    跨工作簿写回已抓取的 ASIN
     BATCH_SIZE = 20
     results = {}
     batch = {}
@@ -595,15 +634,16 @@ def main():
     backend = build_backend(backend_type=backend_type, proxy=proxy_arg)
 
     def flush(batch_results, only_success=False):
-        """把一批结果写回所有工作表；批次为空则跳过。"""
+        """把一批结果写回所有工作簿的对应工作表；批次为空则跳过。"""
         if not batch_results:
             return
-        for info in infos:
-            write_results(info, today_cols[info.name], batch_results,
-                          dry_run, only_success=only_success)
+        for wb in workbooks:
+            for info in wb.infos:
+                write_results(info, wb.today_cols[info.name], batch_results,
+                              dry_run, only_success=only_success)
 
     try:
-        for i, asin in enumerate(asins):
+        for i, asin in enumerate(all_asins):
             res = fetch_product(backend, asin)
             results[asin] = res
             batch[asin] = res
@@ -620,7 +660,7 @@ def main():
                 detail = f"被拦截（{res.error}）"
             else:
                 detail = f"失败（{res.error}）"
-            print(f"  [{i + 1}/{len(asins)}] {asin} -> {detail}"
+            print(f"  [{i + 1}/{len(all_asins)}] {asin} -> {detail}"
                   f"（第 {res.attempts} 次请求）", flush=True)
 
             # 熔断：连续多个页面被拦截，判定整体反爬，立即中止（不写失败值）
@@ -630,27 +670,27 @@ def main():
                 batch = {}
                 print(f"\n[熔断] 连续 {consecutive_blocked} 个页面被反爬拦截，"
                       f"判定当前出口 IP 被亚马逊封锁，立即中止任务。", flush=True)
-                print(f"        已处理 {i + 1}/{len(asins)} 个，"
+                print(f"        已处理 {i + 1}/{len(all_asins)} 个，"
                       f"其余 ASIN 不写入（保持空列，避免写入“{FAIL_TEXT}”污染数据）。",
                       flush=True)
                 print("        处理建议：更换出口 IP/代理后重跑；"
                       "今日列已存在，重跑为覆盖写入，可自动补齐。", flush=True)
                 break
 
-            if (i + 1) % BATCH_SIZE == 0 or i == len(asins) - 1:
+            if (i + 1) % BATCH_SIZE == 0 or i == len(all_asins) - 1:
                 action = "将写回" if dry_run else "已写回"
                 flush(batch)
-                print(f"  [批次写回] 进度 {i + 1}/{len(asins)}，"
+                print(f"  [批次写回] 进度 {i + 1}/{len(all_asins)}，"
                       f"本批 {len(batch)} 个{action}", flush=True)
                 batch = {}
-            if i < len(asins) - 1:
+            if i < len(all_asins) - 1:
                 time.sleep(random.uniform(REQUEST_INTERVAL_MIN, REQUEST_INTERVAL_MAX))
     finally:
         # 无论正常结束、熔断中止还是异常退出，都确保最后一个不足 20 的批次写回
         flush(batch)
         backend.close()
 
-    # 4.1 熔断中止：输出诊断摘要并按退出码 3 结束（跳过标黄对比）
+    # 3. 熔断中止：输出诊断摘要并按退出码 3 结束（跳过标黄对比）
     if blocked_systemic:
         ok = sum(1 for r in results.values() if r.status == "ok")
         nr = sum(1 for r in results.values() if r.status == "no_rating")
@@ -672,7 +712,7 @@ def main():
                             f"⚠️ **亚马逊监控任务触发反爬熔断中止！**\n"
                             f"📅 **日期**：{TODAY}\n"
                             f"⏱️ **耗时**：{elapsed}s\n"
-                            f"📊 **处理进度**：已尝试 {len(results)}/{len(asins)} 个 ASIN\n"
+                            f"📊 **处理进度**：已尝试 {len(results)}/{len(all_asins)} 个 ASIN\n"
                             f"✅ **成功**：{ok} | ⚪ **无评分**：{nr} | 🚫 **被拦截**：{blk}\n\n"
                             f"💡 **说明**：连续 {BLOCK_ABORT_THRESHOLD} 个页面被风控拦截，已自动保存成功数据并安全熔断。请稍后更换出口 IP 或会话后重试。"
                         ),
@@ -687,17 +727,21 @@ def main():
             )
         return 3
 
-    # 5. 对比前一天，不一致把当天单元格标黄
+    # 4. 对比前一天，不一致把当天单元格标黄
     highlight_summary = []
     total_highlighted = 0
-    for info in infos:
-        cnt, desc = compare_and_highlight(info.name, dry_run)
-        print(f"工作表「{info.name}」: {desc}", flush=True)
-        if cnt > 0:
-            highlight_summary.append(f"- **{info.name}**：{cnt} 处变动标黄")
-            total_highlighted += cnt
+    for wb in workbooks:
+        wb_changes = []
+        for info in wb.infos:
+            cnt, desc = compare_and_highlight(info.name, dry_run, url=info.url)
+            print(f"工作簿「{wb.title}」- 工作表「{info.name}」: {desc}", flush=True)
+            if cnt > 0:
+                wb_changes.append(f"  • {info.name}：{cnt} 处")
+                total_highlighted += cnt
+        if wb_changes:
+            highlight_summary.append(f"• **[{wb.title}]({wb.url})**\n" + "\n".join(wb_changes))
 
-    # 6. 摘要
+    # 5. 摘要
     ok = sum(1 for r in results.values() if r.status == "ok")
     nr = sum(1 for r in results.values() if r.status == "no_rating")
     failed = {a: r.error for a, r in results.items() if r.status == "failed"}
@@ -717,13 +761,14 @@ def main():
         tmpl = "blue" if not failed else "orange"
         highlight_text = "\n".join(highlight_summary) if highlight_summary else "各工作表数据与前一日对比无变动"
         fail_text = f"\n❌ **失败商品数**：{len(failed)}" if failed else ""
+        links_text = "\n".join([f"🔗 [{wb.title}]({wb.url})" for wb in workbooks])
         card_content = (
             f"{status_icon} **今日亚马逊商品评分监控已完成！**\n"
             f"📅 **监控日期**：{TODAY}\n"
             f"⏱️ **任务耗时**：{elapsed}s\n"
             f"📊 **抓取统计**：总数 {len(results)} | 成功 {ok} | 无评分 {nr}{fail_text}\n"
             f"⭐ **评分/评论变动标黄**：共 {total_highlighted} 处\n{highlight_text}\n\n"
-            f"🔗 [点击打开飞书监控表格]({_ACTIVE_URL})"
+            f"📋 **监控表格**：\n{links_text}"
         )
         elements = [
             {
